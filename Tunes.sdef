@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<!-- What other apps (Island, Shortcuts, AppleScript) can read and control, shaped like Spotify's. -->
+<dictionary title="Tunes Terminology" xmlns:xi="http://www.w3.org/2003/XInclude">
+    <xi:include href="file:///System/Library/ScriptingDefinitions/CocoaStandard.sdef" xpointer="xpointer(/dictionary/suite)"/>
+    <suite name="Tunes Suite" code="Tuns" description="The song playing in Tunes.">
+        <class name="track" code="cTrk" description="A song.">
+            <cocoa class="TunesTrack"/>
+            <property name="name" code="pnam" type="text" access="r" description="The song's title."/>
+            <property name="artist" code="pArt" type="text" access="r" description="The artist."/>
+            <property name="album" code="pAlb" type="text" access="r" description="The album."/>
+            <property name="duration" code="pDur" type="real" access="r" description="Length in seconds."/>
+            <property name="artwork url" code="aUrl" type="text" access="r" description="Address of the cover art.">
+                <cocoa key="artworkURL"/>
+            </property>
+        </class>
+        <class-extension extends="application">
+            <property name="player state" code="pPlS" type="text" access="r" description="playing, paused or stopped.">
+                <cocoa key="playerState"/>
+            </property>
+            <property name="current track" code="pTrk" type="track" access="r" description="The song now.">
+                <cocoa key="currentTrack"/>
+            </property>
+            <property name="player position" code="pPos" type="real" description="Seconds into the song.">
+                <cocoa key="playerPosition"/>
+            </property>
+            <property name="sound volume" code="pVol" type="integer" description="0 to 100.">
+                <cocoa key="soundVolume"/>
+            </property>
+            <property name="shuffling" code="pShu" type="boolean" access="r" description="Always false (services keep their own).">
+                <cocoa key="shuffling"/>
+            </property>
+            <property name="service" code="pSvc" type="text" access="r" description="The music service showing (YouTube Music, Spotify…).">
+                <cocoa key="serviceName"/>
+            </property>
+        </class-extension>
+        <command name="playpause" code="TunsPlPs" description="Play or pause."><cocoa class="TunesCommand"/></command>
+        <command name="play" code="TunsPlay" description="Play."><cocoa class="TunesCommand"/></command>
+        <command name="pause" code="TunsPaus" description="Pause."><cocoa class="TunesCommand"/></command>
+        <command name="next track" code="TunsNext" description="Skip to the next song."><cocoa class="TunesCommand"/></command>
+        <command name="previous track" code="TunsPrev" description="Back to the previous song."><cocoa class="TunesCommand"/></command>
+    </suite>
+</dictionary>

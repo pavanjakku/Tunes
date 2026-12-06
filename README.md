@@ -1,12 +1,14 @@
 # Tunes
 
-Music services from the web in one Mac app: **YouTube Music, Spotify, SoundCloud, Apple Music, Deezer, TIDAL and Amazon Music**, picked from the menu at the top right (or **Service** menu, ⌘1–⌘7). Each one is the service's real website in its own window, running on Safari's engine, so it sounds the same as in Safari and you sign in with your own accounts. [Island](../Island/README.md) shows what's playing in Tunes like Spotify: artwork, progress ring, live bars, play/pause, skip and seeking.
+**YouTube Music and Spotify** from the web in one Mac app, free and without ads, picked in the sidebar (or the **Service** menu, ⌘1–⌘2; ⌃⌘S hides the sidebar). The song playing shows at the foot of the sidebar, with play/pause and next, and under the service's name in the title bar. Each one is the service's real website in its own window, running on Safari's engine, so it sounds the same as in Safari and you sign in with your own accounts. [Island](../Island/README.md) shows what's playing in Tunes like Spotify: artwork, progress ring, live bars, play/pause, skip and seeking.
 
 ## How it works
 
 - **Every service is read the same way:** through the standard media controls a website gives the Mac (the same information Control Center's Now Playing uses): title, artist, artwork, position, and the site's own play, pause, next, previous and seek actions. So a redesign of a service's page doesn't break it.
-- **Ads:** known ad and tracking servers are blocked for every service. On YouTube Music the ads are also taken out of the player's instructions before the page reads them. If YouTube changes how it delivers ads, some may come back until this is updated. Spotify's and other services' own audio ads come from the same servers as the music and can't be blocked this way.
-- **Copy protection:** Tunes has Apple's FairPlay, like Safari, so every service that plays in Safari plays here (checked 2026-12-06: FairPlay available on every service's page).
+- **Only these two:** they're the services that play free, whose ads Tunes can take out (YouTube Music) or mute and speed through (Spotify). Apple Music and TIDAL need a subscription, and the free SoundCloud, Deezer and Amazon Music play audio ads that can't be blocked, so they aren't offered.
+- **Ads:** known ad and tracking servers are blocked for every service. On YouTube Music the ads are also taken out of the player's instructions before the page reads them. YouTube Music doesn't stop to ask "Continue watching?" after a long time without a click either (it's answered Yes if it asks anyway). If YouTube changes how it delivers ads, some may come back until this is updated. Spotify's own audio ads come from the same servers as the music and can't be blocked this way, so an ad that gets through is muted and sped up, and the sound comes back with the music.
+- **Pause stays paused:** Spotify ignores its own pause button during an ad break and plays the music after it by itself. When Tunes or Island pauses, Tunes keeps the page paused until you press play again (in Tunes, Island, with a media key, or in the page itself).
+- **Copy protection:** Tunes has Apple's FairPlay, like Safari, so both services play here as they do in Safari.
 - **Closing the window keeps the music playing.** Click Tunes in the Dock to bring it back; ⌘Q quits.
 - **Sign-in windows** (Google, Apple, Facebook…) open as small windows of their own and close themselves when done.
 - **Other apps** (Island, Shortcuts, AppleScript) can read and control it like Spotify: `tell application "Tunes" to name of current track`, `player state`, `player position`, `service`, `playpause`, `next track`, `previous track`.
@@ -27,6 +29,6 @@ Quit Tunes, then delete `~/Applications/Tunes.app`. Its sign-ins and website dat
 
 ## Limitations
 
-- Each service's own rules apply: free Spotify and free tiers elsewhere may limit skips or play ads.
+- Each service's own rules apply: free Spotify limits skips.
 - One service plays at a time (switching services stops the music, as closing a browser tab would).
 - Downloads for offline listening aren't possible (they're app-only features of each service).

@@ -1,6 +1,6 @@
-// Tunes — music services from the web in one Mac app (YouTube Music, Spotify, SoundCloud, Apple Music,
-// Deezer, TIDAL, Amazon Music), readable and controllable by other apps: Island shows its songs like
-// Spotify's. Each service is its own real website in a WebKit view (Safari's engine): nothing of theirs
+// Tunes — YouTube Music and Spotify from the web in one Mac app, free and without ads (the only
+// services that play without a subscription and whose ads Tunes can take out or silence), readable and
+// controllable by other apps: Island shows its songs like Spotify's. Each service is its own real website in a WebKit view (Safari's engine): nothing of theirs
 // is copied or changed, and you sign in with your own accounts.
 //
 // Every service is read the same way: through the standard media controls a website gives the Mac
@@ -15,22 +15,23 @@
 // YouTube Music the ads are taken out of the player's instructions before it reads them.
 
 import Cocoa
+import Combine
+import SwiftUI
 import WebKit
 
 struct Service {
     let name: String
     let url: URL
     let symbol: String
+    /// The sidebar tile's colour (a plain colour of the service's mood, not its logo).
+    let tint: Color
 }
 
 let services: [Service] = [
-    Service(name: "YouTube Music", url: URL(string: "https://music.youtube.com/")!, symbol: "play.rectangle"),
-    Service(name: "Spotify", url: URL(string: "https://open.spotify.com/")!, symbol: "waveform"),
-    Service(name: "SoundCloud", url: URL(string: "https://soundcloud.com/discover")!, symbol: "cloud"),
-    Service(name: "Apple Music", url: URL(string: "https://music.apple.com/")!, symbol: "music.note"),
-    Service(name: "Deezer", url: URL(string: "https://www.deezer.com/")!, symbol: "music.quarternote.3"),
-    Service(name: "TIDAL", url: URL(string: "https://listen.tidal.com/")!, symbol: "water.waves"),
-    Service(name: "Amazon Music", url: URL(string: "https://music.amazon.com/")!, symbol: "music.mic"),
+    Service(name: "YouTube Music", url: URL(string: "https://music.youtube.com/")!, symbol: "play.fill",
+            tint: Color(red: 0.93, green: 0.18, blue: 0.20)),
+    Service(name: "Spotify", url: URL(string: "https://open.spotify.com/")!, symbol: "waveform",
+            tint: Color(red: 0.12, green: 0.72, blue: 0.36)),
 ]
 
 /// Safari's own identity: sign-in pages (Google, Apple…) refuse what they think is an embedded web view.
@@ -39,7 +40,7 @@ let safariUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebK
 let changedNotice = Notification.Name("local.tunes.PlaybackStateChanged")
 
 /// The song as the page last reported it.
-struct Playback {
+struct Playback: Equatable {
     var state = "stopped"          // playing, paused, stopped
     var title = "", artist = "", album = "", artwork = ""
     var position = 0.0, duration = 0.0
@@ -59,7 +60,13 @@ let pageScript = """
   // Remember the site's own play/pause/next/previous/seek actions and position as it gives them to the Mac.
   if (ms) {
     const setHandler = ms.setActionHandler.bind(ms);
-    ms.setActionHandler = (action, handler) => { T.handlers[action] = handler; return setHandler(action, handler); };
+    ms.setActionHandler = (action, handler) => {
+      T.handlers[action] = handler;
+      // The Mac's media keys and Control Center call these directly: a play or pause from there counts
+      // like one from Tunes (see T.hold below).
+      const wrapped = handler && ((d) => { if (action === 'play' || action === 'pause') T.hold = action === 'pause'; return handler(d); });
+      return setHandler(action, wrapped);
+    };
     if (ms.setPositionState) {
       const setPos = ms.setPositionState.bind(ms);
       ms.setPositionState = (s) => { T.pos = s ? Object.assign({ at: Date.now() }, s) : null; return setPos(s); };
@@ -79,7 +86,7 @@ let pageScript = """
   const report = () => {
     const el = media();
     const m = ms && ms.metadata;
-    const playing = (ms && ms.playbackState === 'playing') || (el && !el.paused && !el.ended);
+    const playing = !T.hold && ((ms && ms.playbackState === 'playing') || (el && !el.paused && !el.ended));
     const state = (!m || !m.title) ? 'stopped' : (playing ? 'playing' : 'paused');
     let position = el ? el.currentTime : 0, duration = el && isFinite(el.duration) ? el.duration : 0;
     if (T.pos && T.pos.duration) {
@@ -95,15 +102,40 @@ let pageScript = """
   T.report = report;
   setInterval(report, 1000);
 
+  // Told to pause, it stays paused. Some sites ignore their own pause button now and then (Spotify
+  // during an ad break, then plays the music after it by itself), so anything that still plays is
+  // paused directly, until play is pressed again: in Tunes or Island, with a media key, or in the
+  // page itself (sound that starts within 1.5 s of a click or key there; a click elsewhere, such as
+  // the search box, keeps it paused). Only on sites with their own pause action: the others obey a
+  // plain pause, and their media keys play the element directly, which this mustn't undo.
+  T.hold = false;
+  let actedAt = 0;
+  const allMedia = () => new Set([...T.all, ...document.querySelectorAll('video, audio')]);
+  const acted = (e) => { if (e.isTrusted) actedAt = Date.now(); };
+  document.addEventListener('pointerdown', acted, true);
+  document.addEventListener('keydown', acted, true);
+  setInterval(() => {
+    if (!T.hold) return;
+    if (!T.handlers.pause) { T.hold = false; return; }
+    const sounding = [...allMedia()].filter(el => !el.paused);
+    if (!sounding.length) return;
+    if (Date.now() - actedAt < 1500) { T.hold = false; return; }    // you pressed play in the page
+    sounding.forEach(el => { try { el.pause(); } catch (e) {} });
+  }, 250);
+
   // Commands from Tunes: the site's own actions first, the element itself as a fallback.
   T.command = (cmd, value) => {
     const h = T.handlers, el = media();
-    const playing = (ms && ms.playbackState === 'playing') || (el && !el.paused);
+    const playing = !T.hold && ((ms && ms.playbackState === 'playing') || (el && !el.paused));
     try {
       switch (cmd) {
         case 'playpause': return T.command(playing ? 'pause' : 'play');
-        case 'play': h.play ? h.play({ action: 'play' }) : el && el.play(); break;
-        case 'pause': h.pause ? h.pause({ action: 'pause' }) : el && el.pause(); break;
+        case 'play': T.hold = false; h.play ? h.play({ action: 'play' }) : el && el.play(); break;
+        case 'pause':
+          T.hold = true;
+          h.pause ? h.pause({ action: 'pause' }) : el && el.pause();
+          allMedia().forEach(e => { if (!e.paused) { try { e.pause(); } catch (x) {} } });
+          break;
         case 'next': h.nexttrack && h.nexttrack({ action: 'nexttrack' }); break;
         case 'previous': h.previoustrack && h.previoustrack({ action: 'previoustrack' }); break;
         case 'seek': h.seekto ? h.seekto({ action: 'seekto', seekTime: value }) : el && (el.currentTime = value); break;
@@ -115,11 +147,14 @@ let pageScript = """
 
   // Spotify: an ad that still gets through is muted and played at high speed, so the break is silent
   // and short; the sound comes back with the music. An ad is told apart the way Spotify labels it:
-  // "Advertisement • 1 of 2" under the title in its player bar, or "…continue after the break". (Not the
-  // word alone: a song, album or playlist called "Advertisement" must still play.)
+  // its media info names it "Advertisement" with no artist (a real song always has one), or its player
+  // bar says "Advertisement • 1 of 2" or "…continue after the break". (Not the word alone: a song,
+  // album or playlist called "Advertisement" must still play.)
   if (location.hostname === 'open.spotify.com') {
     let inAd = false;
     const isAd = () => {
+      const m = ms && ms.metadata;
+      if (m && /^advertisement$/i.test((m.title || '').trim()) && !(m.artist || '').trim()) return true;
       for (const sel of ['[data-testid="now-playing-widget"]', '[data-testid="now-playing-bar"]', 'footer',
                          '[data-testid="NPV_Panel_OpenDiv"]', 'aside[aria-label]']) {
         const el = document.querySelector(sel);
@@ -139,6 +174,25 @@ let pageScript = """
 
   // YouTube Music: take the ads out of the player's instructions before the page reads them.
   if (location.hostname === 'music.youtube.com') {
+    // YouTube Music stops after a long time without a click or key ("Continue watching?" / "Are you
+    // still there?") and waits for an answer. Music is meant to be left playing: the page's own
+    // "last active" time is kept fresh, and if the question shows anyway it is answered Yes.
+    {
+      const fresh = () => { try { window._lact = Date.now(); } catch (e) {} };
+      setInterval(fresh, 60000);
+      setInterval(() => {
+        for (const d of document.querySelectorAll('ytmusic-you-there-renderer, yt-confirm-dialog-renderer')) {
+          if (!(d.offsetWidth || d.offsetHeight)) continue;                        // not showing
+          if (d.tagName === 'YT-CONFIRM-DIALOG-RENDERER' &&
+              !/continue watching|still (there|watching)/i.test(d.innerText || '')) continue;   // another question
+          // Yes first: one combined search would give whichever button comes first (Cancel can).
+          const b = ['#confirm-button button', '#confirm-button', '#button button', 'button']
+            .map(q => d.querySelector(q)).find(Boolean);
+          if (b) { b.click(); fresh(); }
+        }
+      }, 2000);
+    }
+
     const adKeys = ['adPlacements', 'playerAds', 'adSlots', 'adBreakHeartbeatParams'];
     const strip = (o) => {
       if (!o || typeof o !== 'object') return o;
@@ -204,10 +258,11 @@ final class Player: NSObject, WKScriptMessageHandler {
             || abs(p.position - expected) > 2
         now = p
         if changed { announce() }
+        if changed || p.artwork != TunesModel.shared.now.artwork { TunesModel.shared.now = p }
     }
 
     /// The page went away (a new service, a reload): nothing is playing until it says so.
-    func reset() { now = Playback(); announce() }
+    func reset() { now = Playback(); announce(); TunesModel.shared.now = now }
 
     private func announce() {
         DistributedNotificationCenter.default().postNotificationName(changedNotice, object: "local.tunes",
@@ -255,16 +310,90 @@ final class Player: NSObject, WKScriptMessageHandler {
     }
 }
 
+// MARK: - Sidebar (SwiftUI)
+
+/// What the window shows: the service open and the song (the sidebar and title follow it).
+final class TunesModel: ObservableObject {
+    static let shared = TunesModel()
+    /// The last service used (the sidebar starts there; on the first one it would switch to that).
+    @Published var service = services.first { $0.name == UserDefaults.standard.string(forKey: "service") }?.name
+        ?? services[0].name
+    @Published var now = Playback()
+}
+
+/// A service's icon: its symbol in white on a small rounded tile of its colour, like System Settings.
+struct ServiceIcon: View {
+    let service: Service
+    var body: some View {
+        RoundedRectangle(cornerRadius: 5, style: .continuous)
+            .fill(service.tint.gradient)
+            .frame(width: 20, height: 20)
+            .overlay(Image(systemName: service.symbol).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.white))
+    }
+}
+
+struct Sidebar: View {
+    @ObservedObject var m = TunesModel.shared
+    let pick: (Service) -> Void
+
+    var body: some View {
+        List(selection: Binding<String?>(get: { m.service },
+                                         set: { n in if let s = services.first(where: { $0.name == n }) { pick(s) } })) {
+            Section("Services") {
+                ForEach(services, id: \.name) { s in
+                    Label { Text(s.name) } icon: { ServiceIcon(service: s) }
+                        .tag(Optional(s.name))
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !m.now.title.isEmpty { NowPlayingCard(now: m.now).padding(10) }
+        }
+        .animation(.easeOut(duration: 0.2), value: m.now.title.isEmpty)
+    }
+}
+
+/// The song playing, at the foot of the sidebar: artwork, title, artist, play/pause and next.
+struct NowPlayingCard: View {
+    let now: Playback
+    var body: some View {
+        HStack(spacing: 10) {
+            AsyncImage(url: URL(string: now.artwork)) { img in img.resizable().aspectRatio(contentMode: .fill) }
+                placeholder: { Rectangle().fill(.quaternary).overlay(Image(systemName: "music.note").foregroundStyle(.secondary)) }
+                .frame(width: 38, height: 38)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(now.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                Text(now.artist).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            Button { Player.shared.command("playpause") } label: {
+                Image(systemName: now.state == "playing" ? "pause.fill" : "play.fill").font(.system(size: 14)).frame(width: 22, height: 22)
+            }
+            .help(now.state == "playing" ? "Pause" : "Play")
+            Button { Player.shared.command("next") } label: {
+                Image(systemName: "forward.fill").font(.system(size: 12)).frame(width: 20, height: 22)
+            }
+            .help("Next")
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(.primary)
+        .padding(8)
+        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate,
-                         NSToolbarDelegate {
+                         NSToolbarDelegate, NSToolbarItemValidation {
     var window: NSWindow!
     var web: WKWebView!
     var config: WKWebViewConfiguration!
-    var servicePicker: NSPopUpButton!
     var popups: [NSWindow] = []
-    var service = services[0]
+    var service = services.first { $0.name == TunesModel.shared.service } ?? services[0]
 
     func applicationDidFinishLaunching(_ n: Notification) {
         config = WKWebViewConfiguration()
@@ -281,12 +410,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         web.allowsBackForwardNavigationGestures = true
         Player.shared.web = web
 
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 780),
-                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        // Like Apple's own apps: a see-through sidebar of services that reaches up under the toolbar,
+        // and the page beside it (kept below the toolbar).
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1240, height: 800),
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         window.title = "Tunes"
-        window.minSize = NSSize(width: 560, height: 420)
-        window.contentView = web
+        window.minSize = NSSize(width: 720, height: 460)
+        let split = NSSplitViewController()
+        let sidebarView = NSHostingController(rootView: Sidebar(pick: { [weak self] s in
+            guard let self, s.name != self.service.name else { return }
+            self.open(s)
+        }))
+        sidebarView.sizingOptions = []
+        let side = NSSplitViewItem(sidebarWithViewController: sidebarView)
+        side.minimumThickness = 230; side.maximumThickness = 320; side.canCollapse = true
+        let page = NSViewController()
+        page.view = NSView()
+        web.translatesAutoresizingMaskIntoConstraints = false
+        page.view.addSubview(web)
+        NSLayoutConstraint.activate([
+            web.topAnchor.constraint(equalTo: page.view.safeAreaLayoutGuide.topAnchor),
+            web.bottomAnchor.constraint(equalTo: page.view.bottomAnchor),
+            web.leadingAnchor.constraint(equalTo: page.view.leadingAnchor),
+            web.trailingAnchor.constraint(equalTo: page.view.trailingAnchor),
+        ])
+        split.addSplitViewItem(side)
+        split.addSplitViewItem(NSSplitViewItem(viewController: page))
+        split.splitView.autosaveName = "TunesSplit"
+        window.contentViewController = split
+        window.setContentSize(NSSize(width: 1240, height: 800))
         window.delegate = self
         window.isReleasedWhenClosed = false
         let toolbar = NSToolbar(identifier: "Tunes")
@@ -294,6 +447,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         toolbar.displayMode = .iconOnly
         window.toolbar = toolbar
         window.toolbarStyle = .unified
+        watchSong()
         window.center()
         window.setFrameAutosaveName("Tunes")
         buildMenu()
@@ -315,8 +469,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         Player.shared.serviceName = s.name
         Player.shared.reset()
         UserDefaults.standard.set(s.name, forKey: "service")
-        servicePicker?.selectItem(withTitle: s.name)
-        window.subtitle = s.name
+        TunesModel.shared.service = s.name
+        window.title = s.name
         web.load(URLRequest(url: s.url))
     }
 
@@ -372,44 +526,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     // MARK: Toolbar
 
-    private let pickerID = NSToolbarItem.Identifier("service")
-    private let navID = NSToolbarItem.Identifier("nav")
-    func toolbarDefaultItemIdentifiers(_ t: NSToolbar) -> [NSToolbarItem.Identifier] { [navID, .flexibleSpace, pickerID] }
-    func toolbarAllowedItemIdentifiers(_ t: NSToolbar) -> [NSToolbarItem.Identifier] { [navID, .flexibleSpace, pickerID] }
+    // Sidebar button over the sidebar; back and forward beside the title (the service, and the song
+    // under it); reload at the far end.
+    private let backID = NSToolbarItem.Identifier("back")
+    private let forwardID = NSToolbarItem.Identifier("forward")
+    private let reloadID = NSToolbarItem.Identifier("reload")
+    func toolbarDefaultItemIdentifiers(_ t: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.toggleSidebar, .sidebarTrackingSeparator, backID, forwardID, .flexibleSpace, reloadID]
+    }
+    func toolbarAllowedItemIdentifiers(_ t: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.toggleSidebar, .sidebarTrackingSeparator, backID, forwardID, .flexibleSpace, .space, reloadID]
+    }
     func toolbar(_ t: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        let specs: [NSToolbarItem.Identifier: (String, String, Selector)] = [
+            backID: ("Back", "chevron.left", #selector(goBack)),
+            forwardID: ("Forward", "chevron.right", #selector(goForward)),
+            reloadID: ("Reload", "arrow.clockwise", #selector(reload)),
+        ]
+        guard let (label, symbol, action) = specs[id] else { return nil }
         let item = NSToolbarItem(itemIdentifier: id)
-        if id == pickerID {
-            let p = NSPopUpButton(frame: .zero, pullsDown: false)
-            for s in services {
-                p.addItem(withTitle: s.name)
-                p.lastItem?.image = NSImage(systemSymbolName: s.symbol, accessibilityDescription: nil)
-            }
-            p.target = self
-            p.action = #selector(pickService(_:))
-            p.selectItem(withTitle: service.name)
-            servicePicker = p
-            item.view = p
-            item.label = "Service"
-        } else {
-            let seg = NSSegmentedControl(images: [NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "Back")!,
-                                                  NSImage(systemSymbolName: "chevron.right", accessibilityDescription: "Forward")!,
-                                                  NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Reload")!],
-                                         trackingMode: .momentary, target: self, action: #selector(navigate(_:)))
-            item.view = seg
-            item.label = "Navigate"
-        }
+        item.label = label
+        item.toolTip = label
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+        item.target = self
+        item.action = action
+        item.isBordered = true
+        item.isNavigational = id != reloadID
         return item
     }
-    @objc func pickService(_ sender: NSPopUpButton) {
-        if let s = services.first(where: { $0.name == sender.titleOfSelectedItem }), s.name != service.name { open(s) }
-    }
-    @objc func navigate(_ sender: NSSegmentedControl) {
-        switch sender.selectedSegment {
-        case 0: web.goBack()
-        case 1: web.goForward()
-        default: web.reload()
+    func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
+        switch item.itemIdentifier {
+        case backID: return web.canGoBack
+        case forwardID: return web.canGoForward
+        default: return true
         }
+    }
+
+    /// The song under the service's name in the title bar.
+    private var songWatch: AnyCancellable?
+    private func watchSong() {
+        songWatch = TunesModel.shared.$now
+            .map { $0.title.isEmpty ? "" : ($0.artist.isEmpty ? $0.title : "\($0.title) — \($0.artist)") }
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] text in self?.window.subtitle = text }
     }
 
     // MARK: Menus
@@ -437,7 +598,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             serviceItems.append(it)
         }
         _ = menu("Service", serviceItems)
-        _ = menu("View", [item("Back", #selector(goBack), "["), item("Forward", #selector(goForward), "]"),
+        _ = menu("View", [item("Show Sidebar", #selector(NSSplitViewController.toggleSidebar(_:)), "s", [.command, .control]),
+                          .separator(),
+                          item("Back", #selector(goBack), "["), item("Forward", #selector(goForward), "]"),
                           item("Home", #selector(goHome), "h", [.command, .shift]), .separator(),
                           item("Reload", #selector(reload), "r")])
         _ = menu("Controls", [item("Play / Pause", #selector(playPause), "p"),

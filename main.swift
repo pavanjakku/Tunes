@@ -197,6 +197,17 @@ let pageScript = """
     const strip = (o) => {
       if (!o || typeof o !== 'object') return o;
       for (const k of adKeys) if (k in o) delete o[k];
+      // Best sound it offers, always: YouTube sends each song in a few versions (free accounts: Opus
+      // ~140 kbps and AAC ~130 kbps, "medium", and Opus ~50–70 kbps, "low") and drops to a low one when
+      // the connection seems slow. Like Premium's "Always high": the low ones are left out when a
+      // better one is there, so a song plays at its best version or waits to load it.
+      const sd = o.streamingData;
+      if (sd && Array.isArray(sd.adaptiveFormats)) {
+        const isAudio = (f) => /^audio[/]/.test(f.mimeType || '');
+        const isLow = (f) => /LOW$/.test(f.audioQuality || '');
+        if (sd.adaptiveFormats.some(f => isAudio(f) && f.audioQuality && !isLow(f)))
+          sd.adaptiveFormats = sd.adaptiveFormats.filter(f => !(isAudio(f) && isLow(f)));
+      }
       if (o.playerResponse) strip(o.playerResponse);
       return o;
     };

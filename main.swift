@@ -25,14 +25,207 @@ struct Service {
     let symbol: String
     /// The sidebar tile's colour (a plain colour of the service's mood, not its logo).
     let tint: Color
+    /// Played in its own desktop app instead of a web page (Spotify: the real app, which SpotX can patch).
+    var isApp = false
 }
 
 let services: [Service] = [
     Service(name: "YouTube Music", url: URL(string: "https://music.youtube.com/")!, symbol: "play.fill",
             tint: Color(red: 0.93, green: 0.18, blue: 0.20)),
-    Service(name: "Spotify", url: URL(string: "https://open.spotify.com/")!, symbol: "waveform",
-            tint: Color(red: 0.12, green: 0.72, blue: 0.36)),
+    Service(name: "Spotify", url: URL(string: "about:blank")!, symbol: "waveform",
+            tint: Color(red: 0.12, green: 0.72, blue: 0.36), isApp: true),
 ]
+
+// MARK: - Spotify (the desktop app)
+
+/// The real Spotify app in /Applications. Tunes opens it, shows its song in the sidebar, controls it,
+/// and patches it with SpotX (ads off) in Terminal. Its song is read from the notice Spotify itself
+/// posts on every change, plus AppleScript for the artwork. Tunes doesn't report this song as its own:
+/// Island already reads Spotify directly, so it shows once.
+final class SpotifyApp: ObservableObject {
+    static let shared = SpotifyApp()
+    static let path = "/Applications/Spotify.app"
+    static let spotxCommand = "bash <(curl -sSL https://raw.githubusercontent.com/SpotX-Official/SpotX-Bash/main/spotx.sh)"
+
+    @Published var installed = false
+    @Published var patched = false
+    @Published var version = ""
+    /// Tunes has Spotify picked: only then does its song go to the sidebar.
+    var active = false
+
+    init() {
+        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.spotify.client.PlaybackStateChanged"),
+                                                            object: nil, queue: .main) { [weak self] n in
+            self?.changed(n.userInfo ?? [:])
+        }
+        check()
+    }
+
+    /// Installed, which version, and patched by SpotX (it leaves its backup of Spotify's page, xpui.bak).
+    func check() {
+        let fm = FileManager.default
+        installed = fm.fileExists(atPath: Self.path)
+        patched = fm.fileExists(atPath: Self.path + "/Contents/Resources/Apps/xpui.bak")
+        version = (NSDictionary(contentsOfFile: Self.path + "/Contents/Info.plist")?["CFBundleShortVersionString"] as? String) ?? ""
+    }
+
+    var running: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: "com.spotify.client").isEmpty }
+
+    func open() {
+        guard installed else { return }
+        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: Self.path), configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    private func changed(_ d: [AnyHashable: Any]) {
+        guard active else { return }
+        var p = Playback()
+        let state = (d["Player State"] as? String ?? "").lowercased()
+        p.state = ["playing", "paused"].contains(state) ? state : "stopped"
+        p.title = d["Name"] as? String ?? ""
+        p.artist = d["Artist"] as? String ?? ""
+        p.album = d["Album"] as? String ?? ""
+        p.position = (d["Playback Position"] as? NSNumber)?.doubleValue ?? 0
+        p.duration = ((d["Duration"] as? NSNumber)?.doubleValue ?? 0) / 1000
+        if p.state == "stopped" { p = Playback() }
+        // Same song: keep the artwork already found.
+        let old = TunesModel.shared.now
+        if p.title == old.title && p.artist == old.artist { p.artwork = old.artwork }
+        TunesModel.shared.now = p
+        if p.artwork.isEmpty && !p.title.isEmpty { fetchArtwork() }
+    }
+
+    /// Everything about the song at once (on switching to Spotify), from AppleScript.
+    func refresh() {
+        guard active, running else { TunesModel.shared.now = Playback(); return }
+        let script = """
+        tell application "Spotify"
+          set s to player state as string
+          if s is "stopped" then return {s}
+          set t to current track
+          return {s, name of t, artist of t, album of t, (player position) as string, ((duration of t) / 1000) as string, artwork url of t}
+        end tell
+        """
+        ask(script) { [weak self] r in
+            guard let self, self.active, let r, r.numberOfItems >= 1 else { return }
+            var p = Playback()
+            let item = { (i: Int) in r.numberOfItems >= i ? (r.atIndex(i)?.stringValue ?? "") : "" }
+            let state = item(1)
+            guard state == "playing" || state == "paused" else { TunesModel.shared.now = p; return }
+            p.state = state
+            p.title = item(2); p.artist = item(3); p.album = item(4)
+            p.position = Double(item(5).replacingOccurrences(of: ",", with: ".")) ?? 0
+            p.duration = Double(item(6).replacingOccurrences(of: ",", with: ".")) ?? 0
+            p.artwork = item(7)
+            TunesModel.shared.now = p
+        }
+    }
+
+    private func fetchArtwork() {
+        guard running else { return }
+        ask("tell application \"Spotify\" to artwork url of current track") { r in
+            guard let url = r?.stringValue, !url.isEmpty, SpotifyApp.shared.active else { return }
+            TunesModel.shared.now.artwork = url
+        }
+    }
+
+    /// playpause, play, pause, next, previous: sent to Spotify only if it's open (never starts it).
+    func command(_ cmd: String) {
+        guard running else { if cmd == "play" || cmd == "playpause" { open() }; return }
+        let verb = ["playpause": "playpause", "play": "play", "pause": "pause",
+                    "next": "next track", "previous": "previous track"][cmd]
+        guard let verb else { return }
+        ask("tell application \"Spotify\" to \(verb)") { _ in }
+    }
+
+    /// AppleScript off the main thread (macOS asks once: "Tunes wants to control Spotify").
+    private func ask(_ source: String, _ done: @escaping (NSAppleEventDescriptor?) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            var error: NSDictionary?
+            let r = NSAppleScript(source: source)?.executeAndReturnError(&error)
+            DispatchQueue.main.async { done(error == nil ? r : nil) }
+        }
+    }
+
+    /// Runs SpotX in Terminal, where you see what it does and can answer it. SpotX quits Spotify itself.
+    func patch() {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("local.tunes")
+        let file = dir.appendingPathComponent("Patch Spotify with SpotX.command")
+        let text = """
+        #!/bin/bash
+        clear
+        echo "Patching Spotify with SpotX…"
+        echo
+        \(Self.spotxCommand)
+        echo
+        echo "If it said \\"Operation not permitted\\": System Settings > Privacy & Security > App Management,"
+        echo "turn on Terminal, quit and reopen Terminal, then press Patch with SpotX in Tunes again."
+        echo
+        echo "Done. You can close this window."
+
+        """
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try text.write(to: file, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        } catch { NSSound.beep(); return }
+        let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
+        NSWorkspace.shared.open([file], withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    static func openAppManagementSettings() {
+        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles") {
+            NSWorkspace.shared.open(u)
+        }
+    }
+}
+
+/// What the window shows with Spotify picked: the app's state and what you can do with it.
+struct SpotifyPanel: View {
+    @ObservedObject var app = SpotifyApp.shared
+    let tint = services.first { $0.isApp }!.tint
+
+    var body: some View {
+        VStack(spacing: 14) {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(tint.gradient)
+                .frame(width: 84, height: 84)
+                .overlay(Image(systemName: "waveform").font(.system(size: 38, weight: .semibold)).foregroundStyle(.white))
+                .shadow(color: .black.opacity(0.2), radius: 6, y: 3)
+            Text("Spotify").font(.system(size: 26, weight: .bold))
+            if app.installed {
+                Text("Spotify plays in its own app. Its song shows in the sidebar, and the controls work from here.")
+                    .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 380)
+                Label(app.patched ? "Version \(app.version) · patched with SpotX" : "Version \(app.version) · not patched",
+                      systemImage: app.patched ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(app.patched ? Color.green : Color.orange)
+                    .font(.system(size: 13, weight: .medium))
+                HStack(spacing: 10) {
+                    Button("Open Spotify") { app.open() }
+                        .buttonStyle(.borderedProminent).tint(tint).keyboardShortcut(.defaultAction)
+                    Button(app.patched ? "Patch Again…" : "Patch with SpotX…") { app.patch() }
+                        .help("Runs SpotX in Terminal. Spotify quits while it's patched.")
+                }
+                .controlSize(.large)
+                .padding(.top, 4)
+                VStack(spacing: 4) {
+                    Text("Patch again after every Spotify update, before opening the updated app.")
+                    HStack(spacing: 4) {
+                        Text("Terminal says \u{201C}Operation not permitted\u{201D}?")
+                        Button("Allow Terminal in App Management") { SpotifyApp.openAppManagementSettings() }
+                            .buttonStyle(.link).foregroundStyle(Color.accentColor)
+                    }
+                }
+                .font(.system(size: 11.5)).foregroundStyle(.secondary).padding(.top, 10)
+            } else {
+                Text("Spotify isn't installed in Applications.").foregroundStyle(.secondary)
+                Button("Download Spotify") { NSWorkspace.shared.open(URL(string: "https://www.spotify.com/download/mac/")!) }
+                    .buttonStyle(.borderedProminent).tint(tint).controlSize(.large)
+            }
+        }
+        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
 
 /// Safari's own identity: sign-in pages (Google, Apple…) refuse what they think is an embedded web view.
 let safariUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
@@ -293,6 +486,11 @@ final class Player: NSObject, WKScriptMessageHandler {
     }
 }
 
+/// Play/pause, next, previous from Tunes itself (sidebar, menus): to the Spotify app or the page.
+func control(_ cmd: String) {
+    if SpotifyApp.shared.active { SpotifyApp.shared.command(cmd) } else { Player.shared.command(cmd) }
+}
+
 // MARK: - AppleScript
 
 @objc(TunesTrack) final class TunesTrack: NSObject {
@@ -380,11 +578,11 @@ struct NowPlayingCard: View {
                 Text(now.artist).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)
-            Button { Player.shared.command("playpause") } label: {
+            Button { control("playpause") } label: {
                 Image(systemName: now.state == "playing" ? "pause.fill" : "play.fill").font(.system(size: 14)).frame(width: 22, height: 22)
             }
             .help(now.state == "playing" ? "Pause" : "Play")
-            Button { Player.shared.command("next") } label: {
+            Button { control("next") } label: {
                 Image(systemName: "forward.fill").font(.system(size: 12)).frame(width: 20, height: 22)
             }
             .help("Next")
@@ -402,6 +600,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                          NSToolbarDelegate, NSToolbarItemValidation {
     var window: NSWindow!
     var web: WKWebView!
+    var panel: NSHostingView<SpotifyPanel>!
     var config: WKWebViewConfiguration!
     var popups: [NSWindow] = []
     var service = services.first { $0.name == TunesModel.shared.service } ?? services[0]
@@ -438,14 +637,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         side.minimumThickness = 230; side.maximumThickness = 320; side.canCollapse = true
         let page = NSViewController()
         page.view = NSView()
-        web.translatesAutoresizingMaskIntoConstraints = false
-        page.view.addSubview(web)
-        NSLayoutConstraint.activate([
-            web.topAnchor.constraint(equalTo: page.view.safeAreaLayoutGuide.topAnchor),
-            web.bottomAnchor.constraint(equalTo: page.view.bottomAnchor),
-            web.leadingAnchor.constraint(equalTo: page.view.leadingAnchor),
-            web.trailingAnchor.constraint(equalTo: page.view.trailingAnchor),
-        ])
+        panel = NSHostingView(rootView: SpotifyPanel())
+        panel.isHidden = true
+        for v in [web!, panel!] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            page.view.addSubview(v)
+            NSLayoutConstraint.activate([
+                v.topAnchor.constraint(equalTo: page.view.safeAreaLayoutGuide.topAnchor),
+                v.bottomAnchor.constraint(equalTo: page.view.bottomAnchor),
+                v.leadingAnchor.constraint(equalTo: page.view.leadingAnchor),
+                v.trailingAnchor.constraint(equalTo: page.view.trailingAnchor),
+            ])
+        }
         split.addSplitViewItem(side)
         split.addSplitViewItem(NSSplitViewItem(viewController: page))
         split.splitView.autosaveName = "TunesSplit"
@@ -469,20 +672,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             guard let self else { return }
             if let list { self.config.userContentController.add(list) }
             let last = UserDefaults.standard.string(forKey: "service")
-            self.open(services.first { $0.name == last } ?? services[0])
+            self.open(services.first { $0.name == last } ?? services[0], launching: true)
             self.window.makeKeyAndOrderFront(nil)
             NSApp.activate()
         }
     }
 
-    func open(_ s: Service) {
+    /// One service plays at a time: leaving the Spotify app pauses it; picking it empties the page.
+    func open(_ s: Service, launching: Bool = false) {
+        let spotify = SpotifyApp.shared
+        if spotify.active && !s.isApp && spotify.running { spotify.command("pause") }
         service = s
         Player.shared.serviceName = s.name
         Player.shared.reset()
         UserDefaults.standard.set(s.name, forKey: "service")
         TunesModel.shared.service = s.name
         window.title = s.name
+        spotify.active = s.isApp
+        web.isHidden = s.isApp
+        panel.isHidden = !s.isApp
         web.load(URLRequest(url: s.url))
+        if s.isApp {
+            spotify.check()
+            spotify.refresh()
+            if !launching { spotify.open() }        // picked in the sidebar or menu: bring the app up
+        }
+    }
+
+    // Back in Tunes (after patching in Terminal, say): look at Spotify again.
+    func applicationDidBecomeActive(_ n: Notification) {
+        if SpotifyApp.shared.active { SpotifyApp.shared.check(); SpotifyApp.shared.refresh() }
     }
 
     // Closing the window keeps the music playing (like Spotify); the Dock icon brings it back.
@@ -568,8 +787,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
         switch item.itemIdentifier {
-        case backID: return web.canGoBack
-        case forwardID: return web.canGoForward
+        case backID: return !service.isApp && web.canGoBack
+        case forwardID: return !service.isApp && web.canGoForward
+        case reloadID: return !service.isApp
         default: return true
         }
     }
@@ -614,6 +834,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                           item("Back", #selector(goBack), "["), item("Forward", #selector(goForward), "]"),
                           item("Home", #selector(goHome), "h", [.command, .shift]), .separator(),
                           item("Reload", #selector(reload), "r")])
+        _ = menu("Spotify", [item("Open Spotify", #selector(openSpotify), ""),
+                             item("Patch Spotify with SpotX…", #selector(patchSpotify), "")])
         _ = menu("Controls", [item("Play / Pause", #selector(playPause), "p"),
                               item("Next", #selector(nextTrack), String(Character(UnicodeScalar(NSRightArrowFunctionKey)!))),
                               item("Previous", #selector(previousTrack), String(Character(UnicodeScalar(NSLeftArrowFunctionKey)!)))])
@@ -624,13 +846,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         NSApp.windowsMenu = win
     }
     @objc func pickServiceMenu(_ sender: NSMenuItem) { if services[sender.tag].name != service.name { open(services[sender.tag]) } }
-    @objc func goBack() { web.goBack() }
-    @objc func goForward() { web.goForward() }
+    @objc func goBack() { if !service.isApp { web.goBack() } }
+    @objc func goForward() { if !service.isApp { web.goForward() } }
     @objc func goHome() { open(service) }
-    @objc func reload() { web.reload() }
-    @objc func playPause() { Player.shared.command("playpause") }
-    @objc func nextTrack() { Player.shared.command("next") }
-    @objc func previousTrack() { Player.shared.command("previous") }
+    @objc func reload() { if !service.isApp { web.reload() } }
+    @objc func playPause() { control("playpause") }
+    @objc func nextTrack() { control("next") }
+    @objc func previousTrack() { control("previous") }
+    @objc func openSpotify() { SpotifyApp.shared.open() }
+    @objc func patchSpotify() { SpotifyApp.shared.patch() }
     @objc func showWindow() { window.makeKeyAndOrderFront(nil) }
 }
 

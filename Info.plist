@@ -24,8 +24,6 @@
     <string>public.app-category.music</string>
     <key>NSHighResolutionCapable</key>
     <true/>
-    <key>NSAppleEventsUsageDescription</key>
-    <string>Tunes shows the Spotify app's song and controls play, pause and skip.</string>
     <key>NSAppleScriptEnabled</key>
     <true/>
     <key>OSAScriptingDefinition</key>

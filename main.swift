@@ -453,7 +453,7 @@ struct NowPlayingCard: View {
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate,
-                         NSToolbarDelegate, NSToolbarItemValidation, NSMenuItemValidation {
+                         NSToolbarDelegate, NSToolbarItemValidation, NSMenuItemValidation, NSMenuDelegate {
     var window: NSWindow!
     var web: WKWebView!
     var config: WKWebViewConfiguration!
@@ -669,10 +669,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                           item("Home", #selector(goHome), "h", [.command, .shift]), .separator(),
                           item("Reload", #selector(reload), "r")])
         spotifyStatus = item(SpotifyApp.status, nil, "")
-        _ = menu("Spotify", [spotifyStatus, .separator(),
+        spotifyStatus.isEnabled = false
+        menu("Spotify", [spotifyStatus, .separator(),
                              item("Open Spotify App", #selector(openSpotifyApp), ""),
                              item("Patch Spotify App with SpotX…", #selector(patchSpotifyApp), ""),
-                             item("Allow Terminal in App Management…", #selector(allowTerminal), "")])
+                             item("Allow Terminal in App Management…", #selector(allowTerminal), "")]).delegate = self
         _ = menu("Controls", [item("Play / Pause", #selector(playPause), "p"),
                               item("Next", #selector(nextTrack), String(Character(UnicodeScalar(NSRightArrowFunctionKey)!))),
                               item("Previous", #selector(previousTrack), String(Character(UnicodeScalar(NSLeftArrowFunctionKey)!)))])
@@ -694,9 +695,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     @objc func openSpotifyApp() { SpotifyApp.open() }
     @objc func patchSpotifyApp() { SpotifyApp.patch() }
     @objc func allowTerminal() { SpotifyApp.openAppManagementSettings() }
-    /// The status line is looked at again each time the menu opens (after patching, say).
+    /// The status line is looked at again each time the Spotify menu opens (after patching, say). It has
+    /// no action, so menu validation never reaches it: the menu's delegate updates it instead.
+    func menuNeedsUpdate(_ menu: NSMenu) { spotifyStatus.title = SpotifyApp.status }
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        if item === spotifyStatus { item.title = SpotifyApp.status; return false }
         if item.action == #selector(openSpotifyApp) || item.action == #selector(patchSpotifyApp) { return SpotifyApp.installed }
         return true
     }
